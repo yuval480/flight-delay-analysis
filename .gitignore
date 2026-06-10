@@ -1,0 +1,16 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs
+reports/rejection_log.csv
+
+# OS files
+.DS_Store
+Thumbs.db
