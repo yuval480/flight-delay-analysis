@@ -4,7 +4,13 @@ Provides a CLI menu to run analytical queries against the SQLite database.
 Emphasis: data management and SQL, not UI.
 """
 
-import sqlite3, os, textwrap
+import sqlite3, os, sys, textwrap
+
+# Ensure UTF-8 output so box-drawing characters render on Windows consoles.
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except (AttributeError, ValueError):
+    pass
 
 DB_PATH = "flight_delays.db"
 
@@ -75,7 +81,7 @@ def q_monthly_trend(conn):
                ROUND(AVG(CASE WHEN cancelled=0 THEN arr_delay END),2) AS avg_arr_delay
         FROM flights GROUP BY month ORDER BY month
     """).fetchall()
-    print_table(rows, "Monthly Delay Trend (2024 H1)")
+    print_table(rows, "Monthly Delay Trend (2024)")
 
 
 def q_delay_causes(conn):

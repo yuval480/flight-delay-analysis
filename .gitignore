@@ -11,6 +11,9 @@ __pycache__/
 # Logs
 reports/rejection_log.csv
 
+# Optional synthetic data (regenerate with: python generate_data.py)
+data/synthetic_*.csv
+
 # OS files
 .DS_Store
 Thumbs.db
