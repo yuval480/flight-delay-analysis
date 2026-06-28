@@ -142,12 +142,12 @@ flight_fields = [
     "dep_delay","arr_delay","cancelled","cancellation_code","diverted",
     "carrier_delay","weather_delay","nas_delay","security_delay","late_aircraft_delay"
 ]
-write_csv(flights, "data/flights_raw.csv", flight_fields)
+write_csv(flights, "data/synthetic_flights_raw.csv", flight_fields)
 print(f"Wrote {len(flights)} flight rows (incl. {40} injected duplicates)")
 
 # --- airlines CSV ---
 airline_rows = [{"code": c, "name": n} for c, n in AIRLINES]
-write_csv(airline_rows, "data/airlines.csv", ["code", "name"])
+write_csv(airline_rows, "data/synthetic_airlines.csv", ["code", "name"])
 print(f"Wrote {len(airline_rows)} airlines")
 
 # --- airports CSV ---
@@ -156,7 +156,9 @@ airport_rows = [
      "latitude": r[4], "longitude": r[5]}
     for r in AIRPORTS
 ]
-write_csv(airport_rows, "data/airports.csv", ["iata_code","name","city","state","latitude","longitude"])
+write_csv(airport_rows, "data/synthetic_airports.csv", ["iata_code","name","city","state","latitude","longitude"])
 print(f"Wrote {len(airport_rows)} airports")
 
-print("Data generation complete.")
+print("Synthetic data generation complete (data/synthetic_*.csv).")
+print("NOTE: The project loads the real BTS sample by default; these files are")
+print("      an optional offline fallback and are not used by etl.py.")

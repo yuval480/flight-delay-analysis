@@ -1,15 +1,23 @@
 """
 etl.py — Extract, Transform, Load pipeline
 
+Data source: real BTS (Bureau of Transportation Statistics) Airline On-Time
+Performance data for 2024, a 10,000-row public sample
+(data/flights_2024_sample.csv).
+
 Data Management Challenges addressed:
-  1. DIRTY DATA   — inconsistent airport codes (case, trailing spaces)
-  2. DUPLICATES   — exact duplicate rows from double-ingestion, detected
-                    via a composite natural key before INSERT
-  3. MISSING VALUES — delay breakdowns may be NULL for cancelled/on-time
-                      flights; handled with explicit NULL semantics rather
-                      than imputation, preserving fidelity
-  4. REFERENTIAL INTEGRITY — rows referencing unknown airline/airport codes
-                              are quarantined to a rejection log
+  1. MULTI-SOURCE INTEGRATION — the flat BTS file embeds both flight facts and
+                                airline/airport reference attributes; reference
+                                tables are derived from it before loading.
+  2. FORMAT NORMALISATION — flight numbers arrive as floats ("3535.0") and
+                            airport codes may vary in case/whitespace; both are
+                            normalised before insert.
+  3. DUPLICATES   — repeated rows are detected via a composite natural key
+                    before INSERT (also guarded by a DB UNIQUE constraint).
+  4. MISSING VALUES — dep/arr delays are NULL for cancelled/diverted flights;
+                      handled with explicit NULL semantics, not imputation.
+  5. REFERENTIAL INTEGRITY — rows referencing unknown airline/airport codes
+                              are quarantined to a rejection log.
 """
 
 import sqlite3, csv, os, logging
@@ -17,14 +25,44 @@ import sqlite3, csv, os, logging
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger("etl")
 
-DB_PATH     = "flight_delays.db"
-SCHEMA_PATH = "sql/schema.sql"
+DB_PATH      = "flight_delays.db"
+SCHEMA_PATH  = "sql/schema.sql"
+FLIGHTS_CSV  = "data/flights_2024_sample.csv"   # real BTS 2024 sample
+
+# Carrier code -> official BTS/IATA airline name (small lookup; unknown codes
+# fall back to the code itself so the NOT NULL name constraint never breaks).
+CARRIER_NAMES = {
+    "9E": "Endeavor Air",
+    "AA": "American Airlines",
+    "AS": "Alaska Airlines",
+    "B6": "JetBlue Airways",
+    "DL": "Delta Air Lines",
+    "F9": "Frontier Airlines",
+    "G4": "Allegiant Air",
+    "HA": "Hawaiian Airlines",
+    "MQ": "Envoy Air",
+    "NK": "Spirit Airlines",
+    "OH": "PSA Airlines",
+    "OO": "SkyWest Airlines",
+    "UA": "United Airlines",
+    "WN": "Southwest Airlines",
+    "YX": "Republic Airways",
+}
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
 def clean_airport_code(raw: str) -> str:
     """Normalise airport codes: strip whitespace, uppercase."""
     return raw.strip().upper() if raw else raw
+
+def clean_flight_number(raw: str) -> str:
+    """BTS stores flight numbers as floats ('3535.0'); normalise to integer text."""
+    if raw is None or raw.strip() == "":
+        return ""
+    try:
+        return str(int(float(raw)))
+    except (ValueError, TypeError):
+        return raw.strip()
 
 def int_or_none(v):
     try:
@@ -37,6 +75,56 @@ def float_or_none(v):
         return float(v) if v not in ("", None) else None
     except (ValueError, TypeError):
         return None
+
+# ── reference-table derivation (multi-source integration) ────────────────────
+
+def build_reference_csvs():
+    """
+    Derive airlines.csv and airports.csv from the flat BTS sample.
+
+    The real BTS file embeds reference attributes (city/state per airport,
+    carrier code per flight) inside every flight row. We scan it once to build
+    clean reference tables so that referential integrity can be enforced.
+    """
+    airlines = {}   # code -> name
+    airports = {}   # iata -> (city, state)
+
+    with open(FLIGHTS_CSV, encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            code = row["op_unique_carrier"].strip()
+            if code and code not in airlines:
+                airlines[code] = CARRIER_NAMES.get(code, code)
+
+            for iata_col, city_col, state_col in (
+                ("origin", "origin_city_name", "origin_state_nm"),
+                ("dest",   "dest_city_name",   "dest_state_nm"),
+            ):
+                iata = clean_airport_code(row[iata_col])
+                if iata and iata not in airports:
+                    airports[iata] = (
+                        row[city_col].strip(),
+                        row[state_col].strip(),
+                    )
+
+    with open("data/airlines.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["code", "name"])
+        for code in sorted(airlines):
+            w.writerow([code, airlines[code]])
+
+    with open("data/airports.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["iata_code", "name", "city", "state", "latitude", "longitude"])
+        for iata in sorted(airports):
+            city, state = airports[iata]
+            # name not present in BTS feed -> use city as a human-readable label;
+            # latitude/longitude unknown -> left blank (NULL in the schema).
+            w.writerow([iata, city or iata, city, state, "", ""])
+
+    log.info(f"Derived {len(airlines)} airlines and {len(airports)} airports "
+             f"from {FLIGHTS_CSV}.")
+    return len(airlines), len(airports)
+
 
 # ── database setup ────────────────────────────────────────────────────────────
 
@@ -61,6 +149,9 @@ def load_reference_tables(conn):
     # Airports
     with open("data/airports.csv") as f:
         rows = list(csv.DictReader(f))
+    for r in rows:                       # empty lat/lon -> NULL
+        r["latitude"]  = float_or_none(r["latitude"])
+        r["longitude"] = float_or_none(r["longitude"])
     conn.executemany(
         "INSERT OR IGNORE INTO airports VALUES "
         "(:iata_code,:name,:city,:state,:latitude,:longitude)", rows
@@ -87,15 +178,17 @@ def load_flights(conn):
 
     seen_natural_keys = set()   # in-memory dedup guard (before DB UNIQUE constraint)
 
-    with open("data/flights_raw.csv") as f:
+    with open(FLIGHTS_CSV, encoding="utf-8") as f:
         reader = csv.DictReader(f)
         for row in reader:
-            # ── 1. Normalise dirty fields ──────────────────────────────────
-            origin = clean_airport_code(row["origin"])
-            dest   = clean_airport_code(row["destination"])
+            # ── 1. Normalise / map BTS fields ──────────────────────────────
+            origin       = clean_airport_code(row["origin"])
+            dest         = clean_airport_code(row["dest"])
+            airline_code = row["op_unique_carrier"].strip()
+            flight_num   = clean_flight_number(row["op_carrier_fl_num"])
 
             # ── 2. Referential integrity check ────────────────────────────
-            if row["airline_code"] not in valid_airlines:
+            if airline_code not in valid_airlines:
                 rejection_log.append(("unknown_airline", row))
                 rejected += 1
                 continue
@@ -105,28 +198,28 @@ def load_flights(conn):
                 continue
 
             # ── 3. Duplicate detection via natural key ────────────────────
-            nk = (row["flight_date"], row["flight_number"], origin, dest)
+            nk = (row["fl_date"], flight_num, origin, dest)
             if nk in seen_natural_keys:
                 dup_count += 1
                 continue
             seen_natural_keys.add(nk)
 
             # ── 4. Type coercion + NULL handling ──────────────────────────
-            cancelled = int(row["cancelled"])
+            cancelled = int(float(row["cancelled"]))
 
             flight_row = {
-                "flight_date":        row["flight_date"],
-                "airline_code":       row["airline_code"],
-                "flight_number":      row["flight_number"],
+                "flight_date":        row["fl_date"],
+                "airline_code":       airline_code,
+                "flight_number":      flight_num,
                 "origin":             origin,
                 "destination":        dest,
-                "scheduled_dep_time": int_or_none(row["scheduled_dep_time"]),
-                "scheduled_arr_time": int_or_none(row["scheduled_arr_time"]),
+                "scheduled_dep_time": int_or_none(row["crs_dep_time"]),
+                "scheduled_arr_time": int_or_none(row["crs_arr_time"]),
                 "dep_delay":          float_or_none(row["dep_delay"])   if not cancelled else None,
                 "arr_delay":          float_or_none(row["arr_delay"])   if not cancelled else None,
                 "cancelled":          cancelled,
-                "cancellation_code":  row["cancellation_code"] or None,
-                "diverted":           int(row["diverted"]),
+                "cancellation_code":  row["cancellation_code"].strip() or None,
+                "diverted":           int(float(row["diverted"])),
             }
 
             try:
@@ -190,6 +283,9 @@ if __name__ == "__main__":
     os.makedirs("reports", exist_ok=True)
     if os.path.exists(DB_PATH):
         os.remove(DB_PATH)
+
+    # Derive clean reference tables from the real BTS sample first.
+    build_reference_csvs()
 
     conn = sqlite3.connect(DB_PATH)
     conn.execute("PRAGMA foreign_keys = ON")
